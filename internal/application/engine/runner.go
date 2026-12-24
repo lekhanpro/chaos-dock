@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -11,7 +12,7 @@ import (
 )
 
 type TargetTracker interface {
-	Mark(containerID string)
+	Mark(containerID string) error
 }
 
 type Runner struct {
@@ -46,8 +47,8 @@ func (r *Runner) ApplyNetworkLatency(ctx context.Context, containerID string, de
 	return r.Injector.InjectNetworkLatency(ctx, containerID, delay)
 }
 
-func (r *Runner) ExecuteExperiment(ctx context.Context, exp domainconfig.Experiment) ExperimentResult {
-	res := ExperimentResult{
+func (r *Runner) ExecuteExperiment(ctx context.Context, exp domainconfig.Experiment) (res ExperimentResult) {
+	res = ExperimentResult{
 		Name:            exp.Name,
 		TargetContainer: exp.TargetContainer,
 		FaultType:       exp.Fault.Type,
@@ -69,6 +70,11 @@ func (r *Runner) ExecuteExperiment(ctx context.Context, exp domainconfig.Experim
 		return res
 	}
 
+	if err := ctx.Err(); err != nil {
+		res.Err = fmt.Errorf("not started: %w", err)
+		return res
+	}
+
 	switch exp.Fault.Type {
 	case "network-latency":
 		if r.Injector == nil {
@@ -82,7 +88,7 @@ func (r *Runner) ExecuteExperiment(ctx context.Context, exp domainconfig.Experim
 			return res
 		}
 
-		if err := r.Injector.InjectNetworkLatency(ctx, target, delay); err != nil {
+		if err := r.track(ctx, target, r.Injector.InjectNetworkLatency(ctx, target, delay)); err != nil {
 			res.Err = fmt.Errorf("inject network latency: %w", err)
 			return res
 		}
@@ -95,7 +101,7 @@ func (r *Runner) ExecuteExperiment(ctx context.Context, exp domainconfig.Experim
 		}
 
 		signal := strings.TrimSpace(exp.Fault.Signal)
-		if err := r.Killer.KillContainer(ctx, target, signal); err != nil {
+		if err := r.track(ctx, target, r.Killer.KillContainer(ctx, target, signal)); err != nil {
 			res.Err = fmt.Errorf("kill container: %w", err)
 			return res
 		}
@@ -109,11 +115,21 @@ func (r *Runner) ExecuteExperiment(ctx context.Context, exp domainconfig.Experim
 		return res
 	}
 
-	if r.Tracker != nil {
-		r.Tracker.Mark(target)
+	return res
+}
+
+// track records target for rollback unless faultErr shows the fault was never
+// applied. An interrupted or timed-out command may still have taken effect.
+func (r *Runner) track(ctx context.Context, target string, faultErr error) error {
+	interrupted := ctx.Err() != nil || errors.Is(faultErr, fault.ErrCommandTimeout)
+	if r.Tracker == nil || (faultErr != nil && !interrupted) {
+		return faultErr
 	}
 
-	return res
+	if err := r.Tracker.Mark(target); err != nil {
+		return errors.Join(faultErr, fmt.Errorf("record %s for panic rollback: %w", target, err))
+	}
+	return faultErr
 }
 
 func (r *Runner) RunOnce(ctx context.Context, cfg domainconfig.ChaosConfig) []ExperimentResult {
