@@ -53,7 +53,8 @@ func (r *Runtime) ContainerPID(ctx context.Context, containerID string) (int, er
 		return 0, fmt.Errorf("inspect container %q: %w", containerID, classify(err))
 	}
 	state := res.Container.State
-	if state == nil || !state.Running {
+	// Docker reports a container waiting for its restart policy as running, without a PID.
+	if state == nil || !state.Running || (state.Restarting && state.Pid == 0) {
 		return 0, fmt.Errorf("%w: %q", domainfault.ErrContainerNotRunning, containerID)
 	}
 	if state.Pid <= 0 {

@@ -157,7 +157,7 @@ Unknown fields are rejected, so a misspelled key is an error rather than a silen
 
 ## CLI Usage
 
-Latency experiments and their rollback need root. Build the binary first and run it with `sudo`:
+On Linux, latency experiments and `-panic` need root. `-panic` removes any delay before it restarts a container, even if the only fault was `kill`. Build the binary first and run it with `sudo`:
 
 ```bash
 go build -o bin/chaos-dock ./cmd/chaos-dock

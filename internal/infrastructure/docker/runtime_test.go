@@ -77,13 +77,20 @@ func TestRuntime_ContainerPID(t *testing.T) {
 	}
 }
 
-func TestRuntime_ContainerPIDStopped(t *testing.T) {
-	runtime, _ := newTestRuntime(t, map[string]string{
-		"GET /containers/api/json": `{"Id":"abc","State":{"Running":false,"Pid":0}}`,
-	})
+func TestRuntime_ContainerPIDNotRunning(t *testing.T) {
+	for name, state := range map[string]string{
+		"stopped":                    `{"Running":false,"Pid":0}`,
+		"waiting for restart policy": `{"Running":true,"Restarting":true,"Pid":0}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			runtime, _ := newTestRuntime(t, map[string]string{
+				"GET /containers/api/json": `{"Id":"abc","State":` + state + `}`,
+			})
 
-	if _, err := runtime.ContainerPID(context.Background(), "api"); !errors.Is(err, domainfault.ErrContainerNotRunning) {
-		t.Fatalf("expected ErrContainerNotRunning, got %v", err)
+			if _, err := runtime.ContainerPID(context.Background(), "api"); !errors.Is(err, domainfault.ErrContainerNotRunning) {
+				t.Fatalf("expected ErrContainerNotRunning, got %v", err)
+			}
+		})
 	}
 }
 
