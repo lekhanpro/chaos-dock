@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -20,6 +21,9 @@ const (
 	defaultNsenterBinary = "nsenter"
 	defaultCommandTTL    = 10 * time.Second
 )
+
+// errNoQdisc means there was no netem qdisc (or no interface) to delete.
+var errNoQdisc = errors.New("no qdisc to remove")
 
 type PIDResolver interface {
 	ContainerPID(ctx context.Context, containerID string) (int, error)
@@ -46,7 +50,7 @@ func (n *NetworkLatencyInjector) InjectNetworkLatency(ctx context.Context, conta
 	if containerID == "" {
 		return domainfault.ErrInvalidContainerID
 	}
-	if delay <= 0 {
+	if delay < time.Microsecond {
 		return domainfault.ErrInvalidLatencyDuration
 	}
 	if n.pidResolver == nil {
@@ -58,7 +62,13 @@ func (n *NetworkLatencyInjector) InjectNetworkLatency(ctx context.Context, conta
 		return fmt.Errorf("resolve pid for container %q: %w", containerID, err)
 	}
 
-	args := []string{"qdisc", "replace", "dev", n.interfaceName, "root", "netem", "delay", delay.String()}
+	if sharesOwnNetwork(pid) {
+		return fmt.Errorf("inject latency into container %q: %w", containerID, domainfault.ErrHostNetwork)
+	}
+
+	// tc accepts one number and one unit, so Go's "1m30s" and "500µs" are not valid.
+	tcDelay := strconv.FormatInt(delay.Microseconds(), 10) + "us"
+	args := []string{"qdisc", "replace", "dev", n.interfaceName, "root", "netem", "delay", tcDelay}
 	if err := n.runTC(ctx, pid, args); err != nil {
 		return fmt.Errorf("inject latency into container %q: %w", containerID, err)
 	}
@@ -76,13 +86,22 @@ func (n *NetworkLatencyInjector) RevertNetworkLatency(ctx context.Context, conta
 	}
 
 	pid, err := n.pidResolver.ContainerPID(ctx, containerID)
+	if errors.Is(err, domainfault.ErrContainerNotRunning) {
+		// The network namespace, and any qdisc in it, went away with the container.
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("resolve pid for container %q: %w", containerID, err)
 	}
 
+	if sharesOwnNetwork(pid) {
+		// Latency is never injected here, and the host's own qdisc must stay.
+		return nil
+	}
+
 	args := []string{"qdisc", "del", "dev", n.interfaceName, "root"}
 	err = n.runTC(ctx, pid, args)
-	if err != nil && !isMissingQDisc(err) {
+	if err != nil && !errors.Is(err, errNoQdisc) {
 		return fmt.Errorf("revert latency in container %q: %w", containerID, err)
 	}
 
@@ -93,16 +112,18 @@ func (n *NetworkLatencyInjector) runTC(ctx context.Context, pid int, tcArgs []st
 	callCtx, cancel := context.WithTimeout(ctx, n.commandTimeout)
 	defer cancel()
 
+	// Only the network namespace is entered, so tc comes from the host and the
+	// target image does not need iproute2.
 	nsenterArgs := []string{
 		"--target", strconv.Itoa(pid),
 		"--net",
-		"--mount",
 		"--",
 		"tc",
 	}
 	nsenterArgs = append(nsenterArgs, tcArgs...)
 
 	cmd := exec.CommandContext(callCtx, n.nsenterBinary, nsenterArgs...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C") // the messages are matched below
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -122,29 +143,32 @@ func (n *NetworkLatencyInjector) runTC(ctx context.Context, pid int, tcArgs []st
 		return fmt.Errorf("%w: binary %q not found on host", domainfault.ErrNamespaceToolMissing, n.nsenterBinary)
 	}
 
-	combined := strings.ToLower(strings.TrimSpace(stderr.String() + " " + stdout.String() + " " + err.Error()))
+	output := strings.TrimSpace(stderr.String())
+	combined := strings.ToLower(output + " " + err.Error())
 	switch {
-	case strings.Contains(combined, "tc: not found"),
-		strings.Contains(combined, "executable file not found"),
-		strings.Contains(combined, "command not found"):
-		// Sidecar Pattern: if the target image is distroless/scratch and lacks iproute2,
-		// a privileged helper container can join the same network namespace and run tc.
-		return fmt.Errorf("%w: container namespace does not expose tc/iproute2", domainfault.ErrIPRoute2Missing)
-	case strings.Contains(combined, "cannot open network namespace"),
-		strings.Contains(combined, "no such file or directory"):
-		return fmt.Errorf("%w: %s", domainfault.ErrNetworkNamespaceUnavailable, strings.TrimSpace(stderr.String()))
+	case strings.Contains(combined, "failed to execute tc"):
+		return fmt.Errorf("%w: %s", domainfault.ErrIPRoute2Missing, output)
+	case strings.Contains(combined, "handle of zero"),
+		strings.Contains(combined, "cannot find device"),
+		strings.Contains(combined, "rtnetlink answers: no such file or directory"):
+		return fmt.Errorf("%w: %w: %s", domainfault.ErrTCCommandFailed, errNoQdisc, output)
+	case strings.Contains(combined, "no such file or directory"):
+		return fmt.Errorf("%w: %s", domainfault.ErrNetworkNamespaceUnavailable, output)
 	case strings.Contains(combined, "operation not permitted"),
 		strings.Contains(combined, "permission denied"):
-		return fmt.Errorf("%w: %s", domainfault.ErrInsufficientPrivileges, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("%w: %s", domainfault.ErrInsufficientPrivileges, output)
 	default:
-		return fmt.Errorf("%w: %v: %s", domainfault.ErrTCCommandFailed, err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("%w: %v: %s", domainfault.ErrTCCommandFailed, err, output)
 	}
 }
 
-func isMissingQDisc(err error) bool {
-	if err == nil {
+// sharesOwnNetwork reports whether pid runs in the same network namespace as
+// chaos-dock, which is the case for containers started with --network host.
+func sharesOwnNetwork(pid int) bool {
+	own, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
 		return false
 	}
-	raw := strings.ToLower(err.Error())
-	return strings.Contains(raw, "no such file") || strings.Contains(raw, "cannot find qdisc")
+	target, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", pid))
+	return err == nil && target == own
 }

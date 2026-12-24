@@ -2,10 +2,13 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	domainfault "github.com/lekhanpro/chaos-dock/internal/domain/fault"
 )
 
 // newTestRuntime points a Runtime at a stub Docker Engine API and returns the
@@ -69,8 +72,18 @@ func TestRuntime_ContainerPID(t *testing.T) {
 		t.Fatalf("expected pid 4242, got %d", pid)
 	}
 
-	if _, err := runtime.ContainerPID(context.Background(), "missing"); err == nil {
-		t.Fatal("expected error for unknown container")
+	if _, err := runtime.ContainerPID(context.Background(), "missing"); !errors.Is(err, domainfault.ErrContainerNotFound) {
+		t.Fatalf("expected ErrContainerNotFound, got %v", err)
+	}
+}
+
+func TestRuntime_ContainerPIDStopped(t *testing.T) {
+	runtime, _ := newTestRuntime(t, map[string]string{
+		"GET /containers/api/json": `{"Id":"abc","State":{"Running":false,"Pid":0}}`,
+	})
+
+	if _, err := runtime.ContainerPID(context.Background(), "api"); !errors.Is(err, domainfault.ErrContainerNotRunning) {
+		t.Fatalf("expected ErrContainerNotRunning, got %v", err)
 	}
 }
 
@@ -118,7 +131,7 @@ func TestRuntime_KillAndRestart(t *testing.T) {
 		t.Fatalf("unexpected requests:\n got %s\nwant %s", got, want)
 	}
 
-	if err := runtime.Restart(context.Background(), "missing"); err == nil {
-		t.Fatal("expected error for unknown container")
+	if err := runtime.Restart(context.Background(), "missing"); !errors.Is(err, domainfault.ErrContainerNotFound) {
+		t.Fatalf("expected ErrContainerNotFound, got %v", err)
 	}
 }

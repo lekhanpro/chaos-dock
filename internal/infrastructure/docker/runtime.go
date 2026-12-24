@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
+
+	domainfault "github.com/lekhanpro/chaos-dock/internal/domain/fault"
 )
 
 type Runtime struct {
@@ -47,11 +50,11 @@ func (r *Runtime) ContainerPID(ctx context.Context, containerID string) (int, er
 
 	res, err := r.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
-		return 0, fmt.Errorf("inspect container %q: %w", containerID, err)
+		return 0, fmt.Errorf("inspect container %q: %w", containerID, classify(err))
 	}
 	state := res.Container.State
 	if state == nil || !state.Running {
-		return 0, fmt.Errorf("container %q is not running", containerID)
+		return 0, fmt.Errorf("%w: %q", domainfault.ErrContainerNotRunning, containerID)
 	}
 	if state.Pid <= 0 {
 		return 0, fmt.Errorf("container %q has invalid pid %d", containerID, state.Pid)
@@ -106,7 +109,7 @@ func (r *Runtime) Restart(ctx context.Context, containerID string) error {
 	}
 
 	if _, err := r.client.ContainerRestart(ctx, containerID, client.ContainerRestartOptions{}); err != nil {
-		return fmt.Errorf("restart container %q: %w", containerID, err)
+		return fmt.Errorf("restart container %q: %w", containerID, classify(err))
 	}
 
 	return nil
@@ -122,8 +125,16 @@ func (r *Runtime) Kill(ctx context.Context, containerID string, signal string) e
 	}
 
 	if _, err := r.client.ContainerKill(ctx, containerID, client.ContainerKillOptions{Signal: signal}); err != nil {
-		return fmt.Errorf("kill container %q with signal %q: %w", containerID, signal, err)
+		return fmt.Errorf("kill container %q with signal %q: %w", containerID, signal, classify(err))
 	}
 
 	return nil
+}
+
+// classify maps Docker API errors the application layer acts on to domain errors.
+func classify(err error) error {
+	if errdefs.IsNotFound(err) {
+		return fmt.Errorf("%w: %v", domainfault.ErrContainerNotFound, err)
+	}
+	return err
 }

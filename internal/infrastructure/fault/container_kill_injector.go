@@ -47,7 +47,7 @@ func (c *ContainerKillInjector) KillContainer(ctx context.Context, containerID s
 	}
 
 	if err := c.executor.Kill(ctx, containerID, normalizedSignal); err != nil {
-		return fmt.Errorf("%w: %v", domainfault.ErrContainerKillFailed, err)
+		return fmt.Errorf("%w: %w", domainfault.ErrContainerKillFailed, err)
 	}
 
 	return nil

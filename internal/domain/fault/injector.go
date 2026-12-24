@@ -8,11 +8,14 @@ import (
 
 var (
 	ErrInvalidContainerID          = errors.New("container id is required")
-	ErrInvalidLatencyDuration      = errors.New("latency duration must be greater than zero")
+	ErrInvalidLatencyDuration      = errors.New("latency duration must be at least 1us")
 	ErrInvalidKillSignal           = errors.New("invalid kill signal")
+	ErrContainerNotFound           = errors.New("container does not exist")
+	ErrContainerNotRunning         = errors.New("container is not running")
+	ErrHostNetwork                 = errors.New("container shares the host network, so the fault would hit the whole host")
 	ErrNamespaceToolMissing        = errors.New("namespace tooling is unavailable on host")
 	ErrNetworkNamespaceUnavailable = errors.New("container network namespace is unavailable")
-	ErrIPRoute2Missing             = errors.New("iproute2/tc is not available in target namespace")
+	ErrIPRoute2Missing             = errors.New("iproute2/tc is not available on the host")
 	ErrInsufficientPrivileges      = errors.New("insufficient privileges to alter qdisc")
 	ErrCommandTimeout              = errors.New("fault injection command timed out")
 	ErrTCCommandFailed             = errors.New("tc command execution failed")
