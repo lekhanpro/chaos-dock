@@ -1,9 +1,11 @@
 (() => {
   const targets = document.querySelectorAll(".reveal");
   if (!("IntersectionObserver" in window) || targets.length === 0) {
-    targets.forEach((el) => el.classList.add("in-view"));
     return;
   }
+
+  // Content is only hidden for the reveal effect once this script is running.
+  document.documentElement.classList.add("js");
 
   const observer = new IntersectionObserver(
     (entries, obs) => {
@@ -15,7 +17,7 @@
         obs.unobserve(entry.target);
       });
     },
-    { threshold: 0.18, rootMargin: "0px 0px -8% 0px" },
+    { rootMargin: "0px 0px -8% 0px" },
   );
 
   targets.forEach((el, idx) => {

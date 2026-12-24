@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -11,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/lekhanpro/chaos-dock/internal/application/engine"
 	"github.com/lekhanpro/chaos-dock/internal/application/safety"
@@ -61,35 +62,46 @@ func main() {
 	if err != nil {
 		log.Fatalf("initialize docker runtime: %v", err)
 	}
-	defer runtime.Close()
+	defer func() { _ = runtime.Close() }()
 
 	latencyInjector := faultinfra.NewNetworkLatencyInjector(runtime)
 	killInjector := faultinfra.NewContainerKillInjector(runtime)
-	registry := safety.NewTargetRegistry()
-
-	runner := &engine.Runner{
-		Injector: latencyInjector,
-		Killer:   killInjector,
-		Tracker:  registry,
-	}
-
-	panicButton := &safety.PanicButton{
-		Injector:  latencyInjector,
-		Restarter: runtime,
-		Registry:  registry,
-	}
 
 	if opts.list {
 		listContainers(ctx, runtime)
 		return
 	}
 
+	var registry *safety.TargetRegistry
+	registryDir, err := safety.DefaultRegistryDir()
+	if err == nil {
+		registry = safety.NewTargetRegistry(registryDir)
+	} else if !opts.panic || len(splitCSV(opts.targets)) == 0 {
+		log.Fatal(err)
+	}
+
 	if opts.panic {
-		if err := panicButton.Trigger(ctx, splitCSV(opts.targets)); err != nil {
+		panicButton := &safety.PanicButton{
+			Injector:  latencyInjector,
+			Restarter: runtime,
+			Registry:  registry,
+		}
+
+		err := panicButton.Trigger(ctx, splitCSV(opts.targets))
+		if errors.Is(err, safety.ErrNoTargets) {
+			log.Fatalf("panic rollback: %v: nothing is tracked in %s; name containers with -targets", err, registryDir)
+		}
+		if err != nil {
 			log.Fatalf("panic rollback failed: %v", err)
 		}
 		log.Println("panic rollback completed")
 		return
+	}
+
+	runner := &engine.Runner{
+		Injector: latencyInjector,
+		Killer:   killInjector,
+		Tracker:  registry,
 	}
 
 	cfg, err := configinfra.LoadChaosConfig(opts.configPath)
@@ -99,9 +111,26 @@ func main() {
 
 	switch {
 	case opts.runOnce:
-		runOnce(ctx, runner, cfg)
+		ok := runOnce(ctx, runner, cfg)
+		logTrackedTargets(registry)
+		if !ok {
+			os.Exit(1)
+		}
 	case opts.runScheduled:
 		runScheduled(ctx, runner, cfg)
+		logTrackedTargets(registry)
+	}
+}
+
+// logTrackedTargets reminds the user that faults outlive the process.
+func logTrackedTargets(registry *safety.TargetRegistry) {
+	targets, err := registry.Snapshot()
+	if err != nil {
+		log.Printf("list tracked targets: %v", err)
+		return
+	}
+	if len(targets) > 0 {
+		log.Printf("faults may still be active on: %s (roll back with -panic)", strings.Join(targets, ", "))
 	}
 }
 
@@ -131,51 +160,66 @@ func parseFlags() runOptions {
 	flag.BoolVar(&opts.force, "force", false, "allow overwrite when used with -init-config")
 	flag.Parse()
 
-	if opts.runOnce && opts.runScheduled {
-		log.Fatalf("choose exactly one of -run-once or -run-scheduled")
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected argument %q (commands are flags, see -help)", flag.Arg(0))
 	}
-	if opts.initConfig && opts.validateConfig {
-		log.Fatalf("choose exactly one of -init-config or -validate-config")
-	}
-	if opts.initConfig && (opts.runOnce || opts.runScheduled || opts.panic || opts.list) {
-		log.Fatalf("-init-config cannot be combined with runtime fault commands")
-	}
-	if opts.validateConfig && (opts.runOnce || opts.runScheduled || opts.panic || opts.list) {
-		log.Fatalf("-validate-config cannot be combined with runtime fault commands")
+	if err := opts.validate(); err != nil {
+		log.Fatal(err)
 	}
 
 	return opts
 }
 
+func (o runOptions) validate() error {
+	var chosen []string
+	for _, command := range []struct {
+		name string
+		set  bool
+	}{
+		{"-init-config", o.initConfig},
+		{"-validate-config", o.validateConfig},
+		{"-list", o.list},
+		{"-run-once", o.runOnce},
+		{"-run-scheduled", o.runScheduled},
+		{"-panic", o.panic},
+	} {
+		if command.set {
+			chosen = append(chosen, command.name)
+		}
+	}
+	if len(chosen) > 1 {
+		return fmt.Errorf("choose exactly one of %s", strings.Join(chosen, ", "))
+	}
+	return nil
+}
+
 func runTUI(ctx context.Context) {
 	model := ui.NewModel(ctx)
-	program := tea.NewProgram(model, tea.WithAltScreen())
+	program := tea.NewProgram(model)
 	if _, err := program.Run(); err != nil {
 		log.Fatalf("run tui: %v", err)
 	}
 }
 
-func runOnce(ctx context.Context, runner *engine.Runner, cfg domainconfig.ChaosConfig) {
+func runOnce(ctx context.Context, runner *engine.Runner, cfg domainconfig.ChaosConfig) bool {
 	results := runner.RunOnce(ctx, cfg)
 
-	hadError := false
+	ok := true
 	for _, res := range results {
 		if res.Skipped {
 			log.Printf("[SKIP] %s (%s): %s", res.Name, res.FaultType, res.Message)
 			continue
 		}
 		if res.Err != nil {
-			hadError = true
+			ok = false
 			log.Printf("[FAIL] %s (%s): %v", res.Name, res.FaultType, res.Err)
 			continue
 		}
 
-		log.Printf("[OK] %s (%s): %s (duration=%s)", res.Name, res.FaultType, res.Message, res.Duration().Round(10*time.Millisecond))
+		log.Printf("[OK] %s (%s): %s (duration=%s)", res.Name, res.FaultType, res.Message, res.Duration().Round(time.Millisecond))
 	}
 
-	if hadError {
-		os.Exit(1)
-	}
+	return ok
 }
 
 func runScheduled(ctx context.Context, runner *engine.Runner, cfg domainconfig.ChaosConfig) {
@@ -191,7 +235,7 @@ func runScheduled(ctx context.Context, runner *engine.Runner, cfg domainconfig.C
 			return
 		}
 
-		log.Printf("[OK] %s (%s): %s (duration=%s)", res.Name, res.FaultType, res.Message, res.Duration().Round(10*time.Millisecond))
+		log.Printf("[OK] %s (%s): %s (duration=%s)", res.Name, res.FaultType, res.Message, res.Duration().Round(time.Millisecond))
 	})
 	if err != nil {
 		log.Fatalf("run scheduled experiments: %v", err)

@@ -6,40 +6,54 @@ on:
       - main
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
 
-      - name: Resolve modules
-        run: go mod tidy
+      - name: Check go.mod and go.sum are tidy
+        run: go mod tidy -diff
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
-          version: latest
-          args: --timeout=5m --modules-download-mode=mod
+          version: v2.16.0
+
+      - name: Check for known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
   test:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: stable
 
-      - name: Resolve modules
-        run: go mod tidy
+      - name: Build
+        run: go build ./...
 
       - name: Unit tests
-        run: go test ./...
+        run: go test -race ./...
+
+      - name: Check the Windows and macOS builds
+        run: |
+          GOOS=windows go vet ./...
+          GOOS=darwin go vet ./...

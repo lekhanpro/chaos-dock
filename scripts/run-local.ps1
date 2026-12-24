@@ -6,9 +6,9 @@ param(
   [switch]$Force
 )
 
-$go = "C:\Users\lekhan hr\tools\go\bin\go.exe"
-if (-not (Test-Path $go)) {
-  Write-Error "Go executable not found at $go"
+$go = "go"
+if (-not (Get-Command $go -ErrorAction SilentlyContinue)) {
+  Write-Error "Go executable not found on PATH. Install it from https://go.dev/dl/"
   exit 1
 }
 

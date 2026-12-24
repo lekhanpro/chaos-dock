@@ -13,6 +13,9 @@ type ContainerRestarter interface {
 	Restart(ctx context.Context, containerID string) error
 }
 
+// ErrNoTargets is returned instead of reporting a rollback that did nothing.
+var ErrNoTargets = errors.New("no containers to roll back")
+
 type PanicButton struct {
 	Injector  fault.FaultInjector
 	Restarter ContainerRestarter
@@ -24,30 +27,55 @@ func (p *PanicButton) TriggerAll(ctx context.Context) error {
 }
 
 // Trigger attempts best-effort rollback of network faults and restarts targets.
+// Without containerIDs it uses the tracked targets. Targets that could not be
+// rolled back stay tracked, so the rollback can be repeated.
 func (p *PanicButton) Trigger(ctx context.Context, containerIDs []string) error {
 	containerIDs = normalizeTargets(containerIDs)
 	if len(containerIDs) == 0 && p.Registry != nil {
-		containerIDs = p.Registry.Snapshot()
+		tracked, err := p.Registry.Snapshot()
+		if err != nil {
+			return err
+		}
+		containerIDs = tracked
+	}
+	if len(containerIDs) == 0 {
+		return ErrNoTargets
 	}
 
 	var errs []error
 
 	for _, id := range containerIDs {
-		if p.Injector != nil {
-			if err := p.Injector.RevertNetworkLatency(ctx, id); err != nil {
-				errs = append(errs, fmt.Errorf("revert latency on %s: %w", id, err))
-			}
+		err := p.rollback(ctx, id)
+		if err != nil {
+			errs = append(errs, err)
 		}
 
-		if p.Restarter != nil {
-			if err := p.Restarter.Restart(ctx, id); err != nil {
-				errs = append(errs, fmt.Errorf("restart %s: %w", id, err))
+		// A removed container has nothing left to roll back.
+		if p.Registry != nil && (err == nil || errors.Is(err, fault.ErrContainerNotFound)) {
+			if err := p.Registry.Forget(id); err != nil {
+				errs = append(errs, err)
 			}
 		}
 	}
 
-	if p.Registry != nil {
-		p.Registry.Reset()
+	return errors.Join(errs...)
+}
+
+func (p *PanicButton) rollback(ctx context.Context, id string) error {
+	var errs []error
+
+	if p.Injector != nil {
+		// Where latency injection is unsupported there is none to revert.
+		err := p.Injector.RevertNetworkLatency(ctx, id)
+		if err != nil && !errors.Is(err, fault.ErrUnsupportedPlatform) {
+			errs = append(errs, fmt.Errorf("revert latency on %s: %w", id, err))
+		}
+	}
+
+	if p.Restarter != nil {
+		if err := p.Restarter.Restart(ctx, id); err != nil {
+			errs = append(errs, fmt.Errorf("restart %s: %w", id, err))
+		}
 	}
 
 	return errors.Join(errs...)
