@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	apicontainer "github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 type Runtime struct {
@@ -22,7 +20,7 @@ type ContainerSummary struct {
 }
 
 func NewRuntimeFromEnv() (*Runtime, error) {
-	c, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	c, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, fmt.Errorf("create docker client: %w", err)
 	}
@@ -43,19 +41,23 @@ func (r *Runtime) ContainerPID(ctx context.Context, containerID string) (int, er
 	if containerID == "" {
 		return 0, fmt.Errorf("container id is required")
 	}
+	if r == nil || r.client == nil {
+		return 0, fmt.Errorf("docker runtime client is not initialized")
+	}
 
-	inspect, err := r.client.ContainerInspect(ctx, containerID)
+	res, err := r.client.ContainerInspect(ctx, containerID, client.ContainerInspectOptions{})
 	if err != nil {
 		return 0, fmt.Errorf("inspect container %q: %w", containerID, err)
 	}
-	if inspect.State == nil || !inspect.State.Running {
+	state := res.Container.State
+	if state == nil || !state.Running {
 		return 0, fmt.Errorf("container %q is not running", containerID)
 	}
-	if inspect.State.Pid <= 0 {
-		return 0, fmt.Errorf("container %q has invalid pid %d", containerID, inspect.State.Pid)
+	if state.Pid <= 0 {
+		return 0, fmt.Errorf("container %q has invalid pid %d", containerID, state.Pid)
 	}
 
-	return inspect.State.Pid, nil
+	return state.Pid, nil
 }
 
 func (r *Runtime) ListRunningContainers(ctx context.Context) ([]ContainerSummary, error) {
@@ -63,19 +65,15 @@ func (r *Runtime) ListRunningContainers(ctx context.Context) ([]ContainerSummary
 		return nil, fmt.Errorf("docker runtime client is not initialized")
 	}
 
-	fl := filters.NewArgs()
-	fl.Add("status", "running")
-
-	containers, err := r.client.ContainerList(ctx, apicontainer.ListOptions{
-		All:     false,
-		Filters: fl,
+	list, err := r.client.ContainerList(ctx, client.ContainerListOptions{
+		Filters: make(client.Filters).Add("status", "running"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list running containers: %w", err)
 	}
 
-	out := make([]ContainerSummary, 0, len(containers))
-	for _, c := range containers {
+	out := make([]ContainerSummary, 0, len(list.Items))
+	for _, c := range list.Items {
 		name := ""
 		for _, n := range c.Names {
 			name = strings.TrimPrefix(strings.TrimSpace(n), "/")
@@ -107,7 +105,7 @@ func (r *Runtime) Restart(ctx context.Context, containerID string) error {
 		return fmt.Errorf("docker runtime client is not initialized")
 	}
 
-	if err := r.client.ContainerRestart(ctx, containerID, apicontainer.StopOptions{}); err != nil {
+	if _, err := r.client.ContainerRestart(ctx, containerID, client.ContainerRestartOptions{}); err != nil {
 		return fmt.Errorf("restart container %q: %w", containerID, err)
 	}
 
@@ -123,7 +121,7 @@ func (r *Runtime) Kill(ctx context.Context, containerID string, signal string) e
 		return fmt.Errorf("docker runtime client is not initialized")
 	}
 
-	if err := r.client.ContainerKill(ctx, containerID, signal); err != nil {
+	if _, err := r.client.ContainerKill(ctx, containerID, client.ContainerKillOptions{Signal: signal}); err != nil {
 		return fmt.Errorf("kill container %q with signal %q: %w", containerID, signal, err)
 	}
 

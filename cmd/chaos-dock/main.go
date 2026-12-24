@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 
 	"github.com/lekhanpro/chaos-dock/internal/application/engine"
 	"github.com/lekhanpro/chaos-dock/internal/application/safety"
@@ -149,7 +149,7 @@ func parseFlags() runOptions {
 
 func runTUI(ctx context.Context) {
 	model := ui.NewModel(ctx)
-	program := tea.NewProgram(model, tea.WithAltScreen())
+	program := tea.NewProgram(model)
 	if _, err := program.Run(); err != nil {
 		log.Fatalf("run tui: %v", err)
 	}

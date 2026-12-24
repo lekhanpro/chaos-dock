@@ -7,7 +7,7 @@ import (
 	"time"
 
 	domainconfig "github.com/lekhanpro/chaos-dock/internal/domain/config"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 )
 
 func LoadChaosConfig(path string) (domainconfig.ChaosConfig, error) {
